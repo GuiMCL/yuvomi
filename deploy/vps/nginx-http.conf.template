@@ -1,0 +1,14 @@
+# Managed by the PatinPlanner VPS installer.
+server {
+    listen 80;
+    server_name @@DOMAIN@@;
+
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/patinplanner-acme;
+        default_type text/plain;
+    }
+
+    location / {
+        return 302 https://@@PUBLIC_HOST@@$request_uri;
+    }
+}

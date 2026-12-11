@@ -1,0 +1,480 @@
+import express from 'express';
+import birthdayFeedRouter from './birthday-feed.js';
+import * as db from '../db.js';
+import { withTx } from '../db/tx.ts';
+import { validateRequest } from '../api/validate-request.ts';
+import { collectErrors, date as validateDate, oneOf, str, MAX_TEXT, MAX_TITLE } from '../api/formats.ts';
+import { dataUrlContentMatches } from '../utils/file-signature.js';
+import { mayReadModule } from '../authorize/index.ts';
+import {
+  deleteBirthdayArtifacts,
+  hydrateBirthday,
+  syncBirthdayArtifacts,
+  syncAllBirthdayReminders,
+  listBirthdayImportCandidates,
+  importBirthdaysFromContacts,
+  placeholderBirthDate,
+  birthDateInput,
+  validateYearUnknown,
+  sameNameKey,
+  contactBirthdayMatch,
+} from '../services/birthdays.js';
+
+const router = express.Router();
+router.use('/feed', birthdayFeedRouter);
+const MAX_PHOTO_LENGTH = 6_990_507; // ~5 MB raw image in base64
+const PHOTO_RE = /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/;
+
+function validatePhotoData(val) {
+  if (val === undefined) return { value: undefined, error: null };
+  if (val === null || val === '') return { value: null, error: null };
+  const s = String(val).trim();
+  if (s.length > MAX_PHOTO_LENGTH) return { value: null, error: 'Profile picture is too large.' };
+  if (!PHOTO_RE.test(s)) return { value: null, error: 'Profile picture must be a valid image data URL.' };
+  // Der Regex prueft die Deklaration, diese Zeile den Inhalt (#937).
+  if (!dataUrlContentMatches(s)) return { value: null, error: 'Profile picture content does not match its image type.' };
+  return { value: s, error: null };
+}
+
+function validateNameDay(val) {
+  if (val === undefined) return { value: undefined, error: null };
+  if (val === null || val === '') return { value: null, error: null };
+  const value = String(val).trim();
+  const match = /^(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return { value: null, error: 'Name day must use MM-DD.' };
+  const month = Number(match[1]);
+  const day = Number(match[2]);
+  const candidate = new Date(Date.UTC(2000, month - 1, day));
+  if (candidate.getUTCMonth() !== month - 1 || candidate.getUTCDate() !== day) {
+    return { value: null, error: 'Name day must be a valid month and day.' };
+  }
+  return { value, error: null };
+}
+
+/**
+ * DIE ERINNERUNG EINES GEBURTSTAGS: drei Felder, die der Server bis hierher
+ * ungeprueft schrieb - negative Zahlen, Kommazahlen, Freitext.
+ *
+ * `reminder_offset` ist Text und traegt eine von vier Formen, so wie
+ * `getOffsetMinutes()` und `syncBirthdayCalendarEvent()` in
+ * server/services/birthdays.js sie lesen: `''` = keine Erinnerung und kein
+ * Termin, `null` = am Tag selbst, `'custom'` = Anzahl und Einheit, sonst ganze
+ * Minuten vor 12:00. Neue Minutenwerte muessen ganz und ab 0 sein: ein
+ * negativer Wert erinnert NACH dem Mittag, und das bietet kein Editor an.
+ * Obergrenze ist die groesste Angabe, die die eigene Angabe ausdruecken kann
+ * (999 Wochen) - eine Vorgabe soll nicht weiter reichen als der Weg daneben.
+ *
+ * `reminder_custom_amount` ist 1-999 wie das Zahlenfeld im Editor
+ * (`min="1" max="999"`), `reminder_custom_unit` eine der vier Einheiten, die
+ * `getOffsetMinutes()` kennt. Leer oder null heisst bei beiden „nicht gesetzt";
+ * der Server rechnet dann mit 1 und Tagen, wie bisher.
+ *
+ * BESTANDSWERTE BLEIBEN SCHREIBBAR. Bis v1.6.5 bot der Editor '15', '60' und
+ * '20160' an, und die API nahm jeden Wert. Ein Wert, der GENAU dem
+ * gespeicherten entspricht, geht deshalb unveraendert durch: `PUT` mit einem
+ * zurueckgeschickten Datensatz (GET, ein Feld aendern, PUT) scheitert nicht an
+ * einem Feld, das niemand angefasst hat. Der Editor schickt die Erinnerung nur,
+ * wenn sie sich geaendert hat (#1363) - dann aber alle drei Felder, auch die
+ * verborgene Anzahl, die seit dem Oeffnen den gespeicherten Wert zeigt.
+ */
+const REMINDER_UNITS = ['minutes', 'hours', 'days', 'weeks'];
+const MAX_REMINDER_AMOUNT = 999;
+const MAX_REMINDER_MINUTES = MAX_REMINDER_AMOUNT * 10080;
+
+function isStoredValue(val, stored) {
+  return stored !== undefined && stored !== null && String(val) === String(stored);
+}
+
+/** Eine ganze Zahl ohne Vorzeichen, als Zahl oder als Ziffernfolge. */
+function wholeNumber(val) {
+  if (typeof val === 'number') return Number.isSafeInteger(val) && val >= 0 ? val : null;
+  if (typeof val === 'string' && /^\d{1,9}$/.test(val)) return Number(val);
+  return null;
+}
+
+function validateReminderOffset(val, stored) {
+  if (val === undefined) return { value: undefined, error: null };
+  if (val === null || val === '' || val === 'custom') return { value: val, error: null };
+  if (isStoredValue(val, stored)) return { value: stored, error: null };
+  const minutes = wholeNumber(val);
+  if (minutes === null || minutes > MAX_REMINDER_MINUTES) {
+    return {
+      value: null,
+      error: `Reminder must be empty, "custom" or whole minutes from 0 to ${MAX_REMINDER_MINUTES}.`,
+    };
+  }
+  return { value: String(minutes), error: null };
+}
+
+function validateReminderAmount(val, stored) {
+  if (val === undefined) return { value: undefined, error: null };
+  if (val === null || val === '') return { value: null, error: null };
+  if (isStoredValue(val, stored)) return { value: stored, error: null };
+  const amount = wholeNumber(val);
+  if (amount === null || amount < 1 || amount > MAX_REMINDER_AMOUNT) {
+    return { value: null, error: `Custom reminder amount must be a whole number from 1 to ${MAX_REMINDER_AMOUNT}.` };
+  }
+  return { value: amount, error: null };
+}
+
+function validateReminderUnit(val, stored) {
+  if (val === undefined) return { value: undefined, error: null };
+  if (val === null || val === '') return { value: null, error: null };
+  if (isStoredValue(val, stored)) return { value: stored, error: null };
+  return oneOf(val, REMINDER_UNITS, 'Custom reminder unit');
+}
+
+function validateReminder(body, existing = {}) {
+  return {
+    offset: validateReminderOffset(body.reminder_offset, existing.reminder_offset),
+    amount: validateReminderAmount(body.reminder_custom_amount, existing.reminder_custom_amount),
+    unit: validateReminderUnit(body.reminder_custom_unit, existing.reminder_custom_unit),
+  };
+}
+
+/**
+ * EIN GEBURTSTAG BRINGT DIE IDENTITAET SEINES MITGLIEDS MIT.
+ *
+ * `SELECT *` liefert `family_user_id`, aber nicht die Farbe dahinter - und
+ * damit stand jedes Haushaltsmitglied in der Geburtstagsliste auf derselben
+ * neutralen Scheibe, waehrend dieselbe Person auf der Uebersicht, im Kalender,
+ * in den Aufgaben und (seit v2.22.0) in den Kontakten ihre eigene Farbe traegt.
+ * Die Uebersichtskachel hatte den Join laengst (dashboard.js), die Modulseite
+ * nie - dieselbe Reichweiten-Luecke wie bei der Vollton-Kante im Kalender.
+ *
+ * EIN Select fuer alle drei Lesewege (Liste, Naechste, Einzelabruf), damit die
+ * Luecke nicht an einem davon zurueckkommt.
+ */
+const BIRTHDAY_SELECT = `
+  SELECT birthdays.*,
+         u.display_name AS family_display_name,
+         u.avatar_color AS family_avatar_color,
+         u.avatar_data  AS family_avatar_data
+    FROM birthdays
+    LEFT JOIN users u ON u.id = birthdays.family_user_id`;
+
+function loadBirthday(id) {
+  return db.get().prepare(`${BIRTHDAY_SELECT} WHERE birthdays.id = ?`).get(id);
+}
+
+
+function sortHydrated(rows) {
+  return rows
+    .map((row) => hydrateBirthday(db.get(), row))
+    .sort((a, b) => a.days_until - b.days_until || a.name.localeCompare(b.name));
+}
+
+/**
+ * DER GEBURTSTAG UND SEIN KONTAKT (Critique R22, D7). Bis hierher entstand die
+ * Verknuepfung (`birthdays.contact_id`, Migration 90) nur ueber den Import -
+ * ein von Hand angelegter Geburtstag blieb fuer immer allein, auch wenn es
+ * denselben Menschen im Adressbuch gab (Seed: "Onkel Mike Johnson" zweimal,
+ * ohne Weg zueinander). POST und PUT nehmen `contact_id` jetzt an.
+ *
+ * Geprueft wird in dieser Reihenfolge:
+ *   - `undefined` = Feld fehlt, nichts aendert sich; `null`/`''` loest die
+ *     Verknuepfung (verraet nichts, braucht also kein Kontakte-Recht);
+ *   - derselbe Wert, der schon gespeichert ist, geht durch (GET, ein Feld
+ *     aendern, PUT - wie bei der Erinnerung);
+ *   - ein MITGLIEDS-Geburtstag (`family_user_id`) haengt am Konto, nicht an
+ *     einem Kontakt: 400;
+ *   - wer Kontakte nicht lesen darf, erfuehre ueber das Ergebnis, welche ids
+ *     es gibt: 403 wie beim Import (`contactsHidden`, Mischstelle);
+ *   - der Kontakt muss sichtbar sein wie in GET /contacts (kein Kontakt einer
+ *     Haushaltshilfe): sonst 400 `birthdays_selected_contact_not_found`;
+ *   - traegt er schon einen anderen Geburtstag (auch den Profil-Geburtstag
+ *     eines Mitglieds, #2214): 409 `birthdays_contact_linked`.
+ *     Der eindeutige Index aus Migration 90 haelt dasselbe in der DB.
+ *
+ * KEIN await zwischen dieser Pruefung und dem Schreiben (CLAUDE.md): der
+ * Treiber ist synchron, also kommt kein anderer Request dazwischen. Faengt der
+ * Index trotzdem einen Doppelgriff (zweiter Prozess), wird daraus dieselbe 409
+ * (`isContactLinkConflict`).
+ *
+ * Das DATUM folgt dem Kontakt NICHT (#2124 bleibt eigenstaendig): die
+ * Verknuepfung ist ein Weg zwischen zwei Eintraegen, keine Synchronisation.
+ */
+function checkContactLink(req, raw, existing = null) {
+  if (raw === undefined) return { value: undefined };
+  if (raw === null || raw === '') return { value: null };
+  const id = wholeNumber(raw);
+  if (id === null || id < 1) return { refused: 'invalid' };
+  if (existing && Number(existing.contact_id) === id) return { value: id };
+  if (existing?.family_user_id) return { refused: 'member' };
+  if (contactsHidden(req)) return { refused: 'hidden' };
+  const contact = db.get().prepare(`
+    SELECT c.id FROM contacts c
+     WHERE c.id = ?
+       AND NOT EXISTS (SELECT 1 FROM housekeeping_workers hw WHERE hw.user_id = c.family_user_id)
+  `).get(id);
+  if (!contact) return { refused: 'unknown' };
+  // Auch der Profil-Geburtstag eines Mitglieds belegt dessen Kontakt (#2214).
+  const taken = db.get().prepare(`
+    SELECT b.id FROM contacts c JOIN birthdays b ON ${contactBirthdayMatch('c')}
+     WHERE c.id = ? AND b.id IS NOT ?
+  `).get(id, existing?.id ?? null);
+  if (taken) return { refused: 'taken' };
+  return { value: id };
+}
+
+/** Jede Absage mit ihrem eigenen, literalen Grund (test:api liest sie). */
+function refuseContactLink(res, refused) {
+  switch (refused) {
+    case 'member':
+      return res.status(400).json({ error: 'The birthday of a household member cannot be linked to a contact.', code: 400, reason: 'birthdays_member_not_linkable' });
+    case 'hidden':
+      return res.status(403).json({ error: 'Contact access is required to link a birthday to a contact.', code: 403, reason: 'cross_module_access' });
+    case 'unknown':
+      return res.status(400).json({ error: 'Contact not found.', code: 400, reason: 'birthdays_selected_contact_not_found' });
+    case 'taken':
+      return res.status(409).json({ error: 'This contact is already linked to another birthday.', code: 409, reason: 'birthdays_contact_linked' });
+    default:
+      return res.status(400).json({ error: 'contact_id must be a contact id or null.', code: 400 });
+  }
+}
+
+/** Der eindeutige Index aus Migration 90 hat einen Doppelgriff gefangen. */
+function isContactLinkConflict(err) {
+  return err?.code === 'SQLITE_CONSTRAINT_UNIQUE' && /birthdays\.contact_id/.test(String(err.message));
+}
+
+/**
+ * DER RUHIGE HINWEIS (D7): ein unverknuepfter Geburtstag, dessen Name genau
+ * EINEM unverknuepften Kontakt gleicht, traegt `suggested_contact_id` - die
+ * Seite bietet dort "Verknuepfen" an. Ein verknuepfter traegt `contact_name`,
+ * damit der Dialog die Auswahl beschriften kann, bevor die Kandidaten geladen
+ * sind. Ein Mitgliedskontakt mit Profil-Geburtstag gilt als verknuepft
+ * (#2214) und wird keinem anderen vorgeschlagen. Beides nur fuer wer
+ * Kontakte lesen darf (sonst verriete es das Adressbuch), nie fuer Mitglieder-Geburtstage, und der Vorschlag nur bei
+ * eindeutigem Namen: zwei gleichnamige Kontakte sind eine Frage, die der
+ * Dialog beantwortet, kein Vorschlag.
+ */
+function withContactLinks(req, birthdays) {
+  if (contactsHidden(req)) return birthdays;
+  const rows = db.get().prepare(`
+    SELECT c.id, c.name,
+           EXISTS (SELECT 1 FROM birthdays b WHERE ${contactBirthdayMatch('c')}) AS linked
+      FROM contacts c
+     WHERE NOT EXISTS (SELECT 1 FROM housekeeping_workers hw WHERE hw.user_id = c.family_user_id)
+  `).all();
+  const names = new Map(rows.map((row) => [row.id, row.name]));
+  const byName = new Map();
+  for (const row of rows) {
+    if (row.linked) continue;
+    // Ein Schluessel fuer beide Seiten (sameNameKey, services/birthdays.js).
+    const key = sameNameKey(row.name);
+    byName.set(key, byName.has(key) ? null : row.id);
+  }
+  return birthdays.map((b) => {
+    if (b.contact_id) return names.has(b.contact_id) ? { ...b, contact_name: names.get(b.contact_id) } : b;
+    if (b.family_user_id) return b;
+    const id = byName.get(sameNameKey(b.name));
+    return id ? { ...b, suggested_contact_id: id } : b;
+  });
+}
+
+// Ein unerwarteter Fehler geht an den zentralen Fehlerhandler (#2810): 500 mit
+// festem Satz. Ein `catch` steht nur, wo ein erwarteter Fehler seine eigene
+// Antwort hat.
+router.get('/', validateRequest(), (req, res) => {
+  const userId = req.authUserId || req.session.userId;
+  syncAllBirthdayReminders(db.get(), userId);
+
+  // Spalten qualifiziert: seit dem Join auf `users` waere `name` mehrdeutig.
+  let sql = `${BIRTHDAY_SELECT} WHERE 1=1`;
+  const params = [];
+
+  if (req.query.q) {
+    sql += ' AND birthdays.name LIKE ?';
+    params.push(`%${String(req.query.q).trim()}%`);
+  }
+
+  sql += ' ORDER BY birthdays.name COLLATE NOCASE ASC';
+
+  const rows = db.get().prepare(sql).all(...params);
+  res.json({ data: withContactLinks(req, sortHydrated(rows)) });
+});
+
+router.get('/upcoming', validateRequest(), (req, res) => {
+  const userId = req.authUserId || req.session.userId;
+  syncAllBirthdayReminders(db.get(), userId);
+  const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 5, 1), 50);
+  const rows = db.get().prepare(`${BIRTHDAY_SELECT} ORDER BY birthdays.name COLLATE NOCASE ASC`).all();
+  res.json({ data: sortHydrated(rows).slice(0, limit) });
+});
+
+router.post('/', validateRequest(), (req, res) => {
+  try {
+    const vName = str(req.body.name, 'Name', { max: MAX_TITLE });
+    const vYearUnknown = validateYearUnknown(req.body.year_unknown, 'year_unknown');
+    const vBirthDate = validateDate(birthDateInput(req.body.birth_date, vYearUnknown.value === true), 'Birth date', true);
+    const vNotes = str(req.body.notes, 'Notes', { max: MAX_TEXT, required: false });
+    const vPhoto = validatePhotoData(req.body.photo_data);
+    const vNameDay = validateNameDay(req.body.name_day);
+    const vReminder = validateReminder(req.body);
+    const errors = collectErrors([vName, vYearUnknown, vBirthDate, vNotes, vPhoto, vNameDay, ...Object.values(vReminder)]);
+    if (errors.length) return res.status(400).json({ error: errors.join(' '), code: 400 });
+    const link = checkContactLink(req, req.body.contact_id);
+    if (link.refused) return refuseContactLink(res, link.refused);
+
+    const result = db.get().prepare(`
+      INSERT INTO birthdays (name, birth_date, year_unknown, name_day, notes, photo_data, created_by, reminder_offset, reminder_custom_amount, reminder_custom_unit, contact_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      vName.value,
+      vBirthDate.value,
+      vYearUnknown.value ? 1 : 0,
+      vNameDay.value ?? null,
+      vNotes.value,
+      vPhoto.value ?? null,
+      req.authUserId || req.session.userId,
+      vReminder.offset.value ?? null,
+      vReminder.amount.value ?? null,
+      vReminder.unit.value ?? null,
+      link.value ?? null,
+    );
+
+    const birthday = loadBirthday(result.lastInsertRowid);
+    const synced = withTx(db.get(), () => syncBirthdayArtifacts(db.get(), birthday));
+    res.status(201).json({ data: hydrateBirthday(db.get(), loadBirthday(synced.id)) });
+  } catch (err) {
+    if (isContactLinkConflict(err)) return refuseContactLink(res, 'taken');
+    throw err;
+  }
+});
+
+
+/**
+ * Die beiden Import-Routen lesen aus KONTAKTEN, nicht aus Geburtstagen.
+ *
+ * DER PFAD SAGT `birthdays`, DER INHALT KOMMT AUS `contacts` - und der
+ * Scope-Guard in server/index.js urteilt nur nach dem ersten Pfadsegment:
+ * `moduleForPath('/birthdays')` ergibt `calendar`. Jedes Credential mit
+ * `calendar:read` kam damit an die Kandidatenliste, und die zaehlt JEDEN
+ * Kontakt des Haushalts mit Namen und Geburtsdatum auf, ohne
+ * Sichtbarkeitsfilter. Gemeldet fuer das Wandtablett aus #1208 (Scopes:
+ * dashboard, calendar, tasks, rewards, wetter - `contacts` ist NICHT dabei,
+ * seine aufgeloesten Rechte melden `contacts: none`), aber die Luecke ist
+ * aelter und trifft jedes gescopte API-Token genauso.
+ *
+ * `mayReadModule()` prueft beide Achsen in einem Aufruf - Token-Scopes UND
+ * die Modulrechte der Rolle. Dieselbe Klasse Befund wie die Abo-URLs in
+ * #1241 Runde 1 und wie #823: eine Mischstelle braucht ihre eigene Pruefung,
+ * weil die Middleware am Pfad haengt.
+ */
+function contactsHidden(req) {
+  return !mayReadModule(req, 'contacts');
+}
+
+router.get('/import/candidates', validateRequest(), (req, res) => {
+  if (contactsHidden(req)) {
+    return res.status(403).json({ error: 'Contact access is required to import birthdays.', code: 403, reason: 'cross_module_access' });
+  }
+  const data = listBirthdayImportCandidates(db.get());
+  res.json({ data });
+});
+
+router.post('/import', validateRequest(), (req, res) => {
+  // Schreibt Geburtstage, LIEST aber Kontakte: ohne diesen Riegel waere der
+  // Umweg offen, sich die abgewiesene Liste ueber die angelegten
+  // Geburtstagseintraege doch noch zusammenzusetzen.
+  if (contactsHidden(req)) {
+    return res.status(403).json({ error: 'Contact access is required to import birthdays.', code: 403, reason: 'cross_module_access' });
+  }
+  const userId = req.authUserId || req.session.userId;
+  // 1 bis 500 ganze Zahlen: das Schema (BirthdayImportInput) prueft sie.
+  const ids = req.body.contact_ids;
+  const result = withTx(db.get(), () => importBirthdaysFromContacts(db.get(), ids, userId));
+  res.status(201).json({ data: result });
+});
+
+router.put('/:id', validateRequest(), (req, res) => {
+  try {
+    const userId = req.authUserId || req.session.userId;
+    const id = parseInt(req.params.id, 10);
+    const existing = loadBirthday(id);
+    if (!existing) return res.status(404).json({ error: 'Birthday not found.', code: 404, reason: 'birthdays_birthday_not_found' });
+
+    // Fehlt `year_unknown`, bleibt die gespeicherte Marke. Wer sie abnimmt, muss
+    // das Jahr mitschicken: sonst wuerde das Platzhalterjahr 2000 still zum
+    // echten Geburtsjahr.
+    const vYearUnknown = validateYearUnknown(req.body.year_unknown, 'year_unknown');
+    const yearUnknown = vYearUnknown.value ?? existing.year_unknown === 1;
+    const birthDate = req.body.birth_date !== undefined
+      ? birthDateInput(req.body.birth_date, yearUnknown)
+      : (yearUnknown && existing.year_unknown !== 1 ? placeholderBirthDate(existing.birth_date) : undefined);
+    const checks = [vYearUnknown];
+    if (vYearUnknown.value === false && existing.year_unknown === 1 && req.body.birth_date === undefined) {
+      checks.push({ value: null, error: 'Birth date with its year is required when year_unknown is turned off.' });
+    }
+    if (req.body.name !== undefined) checks.push(str(req.body.name, 'Name', { max: MAX_TITLE, required: false }));
+    if (birthDate !== undefined) checks.push(validateDate(birthDate, 'Birth date'));
+    if (req.body.notes !== undefined) checks.push(str(req.body.notes, 'Notes', { max: MAX_TEXT, required: false }));
+    if (req.body.photo_data !== undefined) checks.push(validatePhotoData(req.body.photo_data));
+    if (req.body.name_day !== undefined) checks.push(validateNameDay(req.body.name_day));
+    const vReminder = validateReminder(req.body, existing);
+    checks.push(...Object.values(vReminder));
+    const errors = collectErrors(checks);
+    if (errors.length) return res.status(400).json({ error: errors.join(' '), code: 400 });
+    const link = checkContactLink(req, req.body.contact_id, existing);
+    if (link.refused) return refuseContactLink(res, link.refused);
+
+    const vPhoto = req.body.photo_data !== undefined ? validatePhotoData(req.body.photo_data) : { value: undefined };
+    const vNameDay = req.body.name_day !== undefined ? validateNameDay(req.body.name_day) : { value: undefined };
+
+    db.get().prepare(`
+      UPDATE birthdays
+      SET name = COALESCE(?, name),
+          birth_date = COALESCE(?, birth_date),
+          year_unknown = ?,
+          name_day = ?,
+          notes = ?,
+          photo_data = ?,
+          reminder_offset = ?,
+          reminder_custom_amount = ?,
+          reminder_custom_unit = ?,
+          contact_id = ?,
+          updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+      WHERE id = ?
+    `).run(
+      req.body.name?.trim() ?? null,
+      birthDate ?? null,
+      yearUnknown ? 1 : 0,
+      req.body.name_day !== undefined ? vNameDay.value : existing.name_day,
+      req.body.notes !== undefined ? (req.body.notes?.trim() || null) : existing.notes,
+      req.body.photo_data !== undefined ? (vPhoto.value ?? null) : existing.photo_data,
+      vReminder.offset.value !== undefined ? vReminder.offset.value : existing.reminder_offset,
+      vReminder.amount.value !== undefined ? vReminder.amount.value : existing.reminder_custom_amount,
+      vReminder.unit.value !== undefined ? vReminder.unit.value : existing.reminder_custom_unit,
+      link.value !== undefined ? link.value : existing.contact_id,
+      id,
+    );
+
+    const updated = loadBirthday(id);
+    withTx(db.get(), () => syncBirthdayArtifacts(db.get(), updated));
+    res.json({ data: hydrateBirthday(db.get(), loadBirthday(id)) });
+  } catch (err) {
+    if (isContactLinkConflict(err)) return refuseContactLink(res, 'taken');
+    throw err;
+  }
+});
+
+router.delete('/:id', validateRequest(), (req, res) => {
+  const userId = req.authUserId || req.session.userId;
+  const id = parseInt(req.params.id, 10);
+  const existing = loadBirthday(id);
+  if (!existing) return res.status(404).json({ error: 'Birthday not found.', code: 404, reason: 'birthdays_birthday_not_found' });
+
+  withTx(db.get(), () => {
+    deleteBirthdayArtifacts(db.get(), existing);
+    db.get().prepare('DELETE FROM birthdays WHERE id = ?').run(id);
+  });
+
+  res.status(204).end();
+});
+
+router.get('/meta/options', validateRequest(), (_req, res) => {
+  res.json({ data: { photoMaxBytes: MAX_PHOTO_LENGTH, acceptedImageTypes: ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] } });
+});
+
+export default router;

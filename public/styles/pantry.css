@@ -1,0 +1,533 @@
+/**
+ * Modul: Vorrat (Pantry)
+ * Zweck: Bestandsliste mit Lagerort-Gruppen, Ablauf-Badges und Mengen-Stepper
+ */
+
+@layer legacy {
+
+.pantry-page {
+  /* Geteilter Küchen-Akzent, siehe --module-kitchen in tokens.css. */
+  --module-accent: var(--module-kitchen);
+  display: flex;
+  flex-direction: column;
+  /* Platz lesen, nicht nachrechnen: die Kette .app-content → .page-transition
+   * reicht ihn durch, inklusive der FAB-Zone. Die Tab-Leiste zieht ihre Höhe
+   * zusätzlich ab (siehe .has-kitchen-tabs in kitchen-tabs.css). */
+  height: 100%;
+  overflow: hidden;
+}
+
+@media (min-width: 1024px) {
+  .pantry-page {
+    height: 100%;
+  }
+}
+
+/* Der Kopf ist der kanonische .page-toolbar in der Variante --in-group
+ * (layout.css); die frühere eigene .pantry-toolbar entfällt samt ihrer
+ * Padding- und Flex-Regeln, die der Kopf schon mitbringt. Der Lagerort-Button
+ * sitzt im __actions-Slot und braucht kein eigenes flex-shrink mehr. */
+
+/* .pantry-search traegt keine eigene Breite mehr (Re-Critique 2026-09-27,
+ * D4): sie ist der Center-Slot, Breite und Stelle kommen aus page-search.css
+ * (`--page-search-width`). */
+
+/* DIE CHIPREIHE STEHT IM PORT (Kopfregel mobil, 2026-09-26).
+ *
+ * Sie war eine feste Zeile zwischen Kopf und Liste und hielt den Port mobil
+ * bei y181 fest (A8). Jetzt ist sie das erste Kind von `.pantry-list` und
+ * traegt die geteilte Form `.page-chip-row` (layout.css): waagerecht
+ * scrollend, senkrecht mit der Liste weg, kein eigener Seitenrand - die Liste
+ * polstert schon. Damit entfaellt auch die Sonderform der kompakten Hoehe, die
+ * Kopf und Filterzeile per Grid auf eine Zeile legte: ueber dem Port steht nur
+ * noch der Kopf.
+ *
+ * Die Mindesthoehe, die die Reihe im Grid-Port braucht, traegt der Baustein
+ * selbst (`.page-chip-row`, layout.css). */
+.pantry-filters {
+  /* Die Reihe gehoert zur ersten Gruppe, nicht zwischen zwei: statt des
+   * Gruppen-Abstands des Ports (--space-5, .list-scroller in list-row.css)
+   * steht unter ihr nur ihr eigenes Polster plus --space-2. */
+  margin-block-end: calc(var(--space-2) - var(--space-5));
+}
+
+/* Mit Chipreihe traegt die Reihe das obere Polster des Ports selbst - sonst
+ * begaenne die erste Zeile 24px TIEFER als vor dem Umzug (gemessen 245 statt
+ * 221), obwohl darueber eine feste Zeile weniger steht. */
+.pantry-list:has(> .pantry-filters:not([hidden])) {
+  padding-top: 0;
+}
+
+/* Die Sammelaktions-Leiste („Alles auf die Einkaufsliste", sobald der
+ * Fast-leer-Filter aktiv ist) braucht in dieser Seite keinen Träger mehr: sie
+ * ist seit Etappe 5 die Pille der unteren Shell-Zone (.list-bulkbar in
+ * layout.css, gesetzt über utils/bulk-pill.js). Hier stand zuletzt ein
+ * `.pantry-bulkbar-slot`, der ihr die Content-Spalte gab - der letzte Rest
+ * eines Wohnorts im Inhalt. */
+
+/* Scroller, Lesemaß, FAB-Auslauf, Gruppen-Abstand: .list-scroller
+ * (styles/list-row.css), im Markup neben .pantry-list.
+ *
+ * Hier bleibt nur der Träger der Content-Spalte: im Vorrat ist die Liste selbst
+ * der Träger (im Einkauf ist es #list-content darüber). Genau deshalb setzt
+ * .list-scroller KEIN padding-inline - es würde sich in einem der beiden Tabs
+ * addieren. */
+.pantry-list {
+  padding-inline: var(--page-inline-pad);
+  padding-top: var(--space-4);
+}
+
+/* KEINE SEITENSPALTE (R24, E2). Ab 60rem stand hier das Nebenpanel „Im
+ * Blick" neben der Liste - dieselben Artikel wie Chip und Zeilen-Etikett.
+ * Die Liste steht jetzt in jeder Breite auf dem Lesemass der Seite
+ * (`page-measure--narrow`), der Koerper ist nur noch ihr Rahmen. */
+.pantry-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* KEINE reservierte FAB-Gasse mehr. Sie stand hier und in shopping.css als
+ * `padding-inline-end: var(--fab-lane)` und war kollisionsfrei um den Preis von
+ * 76px in JEDER Zeile - bei 320px 24% der Viewportbreite. Den Freiraum trägt
+ * stattdessen `--fab-safe-zone` (Marge an .app-content, layout.css): kein Platz
+ * in der Zeile, sondern ein kürzerer Scrollport. */
+
+/* `.pantry-empty-hint` ist entfallen (Block 2): ohne Fundstelle im Markup -
+ * der Vorrat rendert seine Leerzustände über mountEmptyState. */
+
+/* Der Kopf endet an der Kuechen-Leiste, nicht am Lesemass (Re-Critique
+ * 2026-09-27, D3): die Primaeraktion steht in allen vier Kuechen-Tabs an
+ * derselben Stelle. Kein `--narrow` im Markup mehr. */
+.pantry-page .page-toolbar--in-group {
+  flex-wrap: wrap;
+}
+
+/* --------------------------------------------------------
+ * Lagerort-Gruppen
+ * -------------------------------------------------------- */
+
+/* Gruppe, Gruppenkopf, Gruppenfläche und Zähler kommen aus der geteilten
+ * Grammatik (styles/list-row.css): .list-group, .list-group__title,
+ * .list-group__count und der Träger .row-carrier (bis Runde 5 .list-rows).
+ * Der Vorrat war hier der Ausreißer -
+ * 14px/text-transform:none gegen 12px/uppercase in den beiden Geschwistertabs. */
+
+/* Lange Listen rechnen nur, was in Sicht ist (Critique R21 S8; dieselbe Regel
+ * wie die Agenda in calendar.css): ab dem zweiten Lagerort ueberspringt der
+ * Browser Gruppen ausser Sicht, `auto` merkt sich ihre echte Hoehe, und
+ * `overflow-clip-margin` laesst den Schatten des Traegers ueber die Kante. */
+@supports (content-visibility: auto) and (contain-intrinsic-size: auto none auto 1px) {
+  .pantry-group + .pantry-group {
+    content-visibility: auto;
+    contain-intrinsic-size: auto none auto 210px;
+    overflow-clip-margin: var(--space-2);
+  }
+}
+
+/* --------------------------------------------------------
+ * Zeile
+ * -------------------------------------------------------- */
+
+/* Geometrie, Fläche, Trennlinie, Hover und Umbruchverhalten der Zeile kommen aus
+ * .list-row (styles/list-row.css). Hier bleibt nur, was den Vorrat
+ * unterscheidet: der Leer-Zustand, die Kopfzeile mit Badges, der Stepper und die
+ * Farbe der Abschluss-Aktion.
+ *
+ * Weggefallen ist unter anderem `flex-wrap: wrap`: es ließ die Metazeile unter
+ * die Bedienung rutschen (gemessen y=463 gegen y=427) und war der eigentliche
+ * Grund, aus dem diese Zeile einen eigenen Rahmen brauchte. */
+
+/* Leer: gedämpft, aber nicht ausgegraut - die Zeile bleibt bedienbar, sie ist
+ * nur nachrangig. Deshalb nur der Text, nicht die ganze Zeile (der Stepper
+ * bliebe sonst optisch deaktiviert, obwohl "+" funktioniert).
+ *
+ * Der Name verträgt die Opazität (5,30:1), die Meta-Zeile nicht: sie startet
+ * bei --color-text-secondary und fiel mit 0.65 auf 2,65:1 (Critique P1, WCAG
+ * 1.4.3). Sie bekommt deshalb das Tertiär-Token statt einer Ausblendung. */
+.pantry-row--out .list-row__name {
+  opacity: 0.65;
+}
+
+.pantry-row--out .list-row__meta {
+  color: var(--color-text-tertiary);
+}
+
+/* 6rem-Basis: auf einem 375px-Telefon bleibt neben Stepper (≈159px) und
+ * Warenkorb (≈52px) genau so viel Platz. Der Name schrumpft dort und bricht
+ * INNERHALB seiner Spalte um - das kostet dieselbe Höhe wie ein Zeilenumbruch.
+ * Wächst die Zeile, wächst der Name mit (flex-grow), auf dem Desktop steht ihm
+ * die volle Breite offen.
+ *
+ * Dass alle Namen an derselben Kante beginnen, leistet seit Critique
+ * 2026-07-29 die DOM-Reihenfolge (main vor actions, siehe pantry.js): vorher
+ * stand der Stepper davor und schob die Kante je nach Wertbreite um bis zu
+ * 95px hin und her - „Butter" begann bei x=485, „Naturjoghurt" bei x=390. */
+/* Textspalte, Button-Reset, Zielgröße, Fokusring und die vertikale Zentrierung
+ * per align-content kommen aus .list-row__main und
+ * .list-row__main--interactive (styles/list-row.css) - inklusive des
+ * Kommentars, warum es align-content und nicht justify-content sein muss. */
+
+.pantry-row__headline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+}
+
+/* DER STATUS STEHT IN DER METAZEILE, NACH DER MENGE (R24, Critique
+ * 2026-10-26 G3-Vorrat-P2-1). Bis R24 stand das Paar als Flex-Traeger neben dem
+ * Namen und sprang mit dessen Laenge - am Desktop frei schwebend, am Telefon mal
+ * neben, mal unter dem Namen. In der Metazeile ist es Text wie die Menge davor:
+ * inline, mit dem Mittelpunkt der Zeile als Trenner. Jede Marke nimmt ihren
+ * Mittelpunkt mit (`nowrap` samt ::before), sodass keine Zeile mit „·" beginnt. */
+.pantry-row__badges {
+  display: inline;
+}
+/* Name und Metazeile kommen aus .list-row__name / .list-row__meta. Die
+ * Regel „umbrechen statt abschneiden" ist dort verallgemeinert: sie galt zuerst
+ * für das MHD im Vorrat, gilt jetzt genauso für den Artikelnamen im Einkauf, der
+ * bei 320px auf vier lesbare Zeichen gekürzt war. */
+
+/* ── DIE MELDUNG TRAEGT IHREN TON IN DER SCHRIFT, NICHT UNTER IHR ──
+ *
+ * Semantische Toene tragen als Schrift auf der Kartenflaeche (Danger 5,38:1 /
+ * 5,20:1, Warning 4,96:1 / 7,13:1 - AA fuer Kleintext); eine Toenung darunter
+ * machte „Noch 2 Tage" und „Fast leer" ununterscheidbar. Eine Meldung wird
+ * GELESEN - ihr Ton gehoert auf die Zeichen. Seit R24 steht sie in der
+ * Metazeile und nimmt deren Groesse an; das Gewicht hebt sie von MHD und Ort ab. */
+.pantry-badge {
+  font-weight: var(--font-weight-semibold);
+  white-space: nowrap;
+}
+
+.pantry-badge::before {
+  content: ' · ';
+  font-weight: var(--font-weight-regular);
+  color: var(--color-text-secondary);
+}
+
+.pantry-badge--danger  { color: var(--color-danger); }
+.pantry-badge--warning { color: var(--color-warning); }
+
+/* Die Bedien-Gruppe kommt aus .list-row__actions.
+ *
+ * Der Warenkorb sitzt in einem festen Slot an ihrem ANFANG. Vorher stand er
+ * absolut an der rechten Zeilenkante - also genau in der Ecke, die der fixierte
+ * FAB besetzt: 87% Überdeckung im Ruhezustand bei 393px, der höchste Einzelwert
+ * des Moduls, auf der folgenreichsten Zeilenaktion (Critique 2026-07-30).
+ *
+ * Der Slot bleibt auch leer stehen. Ohne ihn wäre die Bedienzone je Zeile
+ * unterschiedlich breit - der Warenkorb erscheint nur bei leeren und knappen
+ * Artikeln - und die Minus-Buttons stünden in jeder Zeile woanders. Genau
+ * deshalb war der Knopf ursprünglich an die Zeilenkante gewandert; der Slot löst
+ * dasselbe Problem, ohne die FAB-Ecke zu betreten. */
+.pantry-row__cart-slot {
+  width: var(--target-lg);
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* DER LEERE SLOT HAT NIE GEHALTEN, WAS ER VERSPRACH.
+ *
+ * Er wurde immer gerendert, „sonst wäre die Bedienzone in jeder Zeile anders
+ * breit und die Minus-Buttons stünden pro Zeile woanders". Das war richtig,
+ * SOLANGE die Bedienung vor dem Namen im DOM stand. Am 2026-07-29 ist sie
+ * dahinter gewandert (`li.append(main, actions)`, pantry.js) - seitdem ist
+ * `.list-row__main` das wachsende Element und die Bedienzone klebt an der
+ * Zeilenkante. Der Stepper ist ihr letztes Kind und steht damit von selbst
+ * bündig, ob ein Warenkorb davor liegt oder nicht.
+ *
+ * NACHGEMESSEN AM GERENDERTEN DOKUMENT (390x844, 12 Zeilen, 5 davon mit
+ * Warenkorb): die linke Kante des Minus-Knopfs liegt bei x=261 - mit leerem
+ * Slot und ohne ihn, in JEDER Zeile. Was der Slot wirklich kostete, war die
+ * Textspalte: 168px statt 220px, und das war der Umbruch der Metazeile.
+ *
+ * Die Begründung ist damit abgelaufen, nicht falsch gewesen. */
+.pantry-row__cart-slot:empty {
+  display: none;
+}
+
+.pantry-row__cart {
+  color: var(--module-accent);
+}
+
+/* --------------------------------------------------------
+ * Mengen-Stepper
+ * -------------------------------------------------------- */
+
+.pantry-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+  /* Eine Variable statt zwei Regelsätze: die Knopfgröße wechselt mit der
+   * Zeigerfähigkeit, und die Kompaktbreite unten muss mit derselben Zahl rechnen. */
+  --pantry-step-btn: var(--target-md);
+}
+
+/* RUHIG WIE `.row-action` (Critique 2026-10-16). Zwei beringte 48px-Kreise
+ * je Zeile machten den Stepper zum lautesten Element der Liste - vierzehn
+ * Zeilen, achtundzwanzig Ringe. Er traegt jetzt die Haut der Zeilenaktion:
+ * keine Kante, keine Flaeche, Flaeche erst im Hover. Die Trefferflaeche
+ * bleibt dieselbe (`--pantry-step-btn`, mobil --target-base). Das Zeichen
+ * steht sekundaer statt tertiaer: es ist hier die Bedienung selbst, nicht
+ * eine Nebenaktion. */
+.pantry-stepper__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--pantry-step-btn);
+  height: var(--pantry-step-btn);
+  flex-shrink: 0;
+  border: none;
+  border-radius: var(--radius-full);
+  background-color: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.pantry-stepper__btn:hover:not(:disabled) {
+  background-color: var(--color-surface-hover);
+  color: var(--color-text-primary);
+}
+
+.pantry-stepper__btn:active:not(:disabled) {
+  background-color: var(--color-surface-hover);
+}
+
+.pantry-stepper__btn:focus-visible {
+  outline: var(--focus-ring-width) solid var(--focus-ring-color);
+  outline-offset: var(--focus-ring-offset);
+}
+
+.pantry-stepper__btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* Die Menge führt die Metazeile. Sie stand bis zum 12.08.2026 als
+ * `.pantry-stepper__value` ZWISCHEN den Knöpfen; warum sie umgezogen ist, steht
+ * an ihrer Aufbaustelle in pantry.js.
+ *
+ * Sie hebt sich in der grauen Metazeile auf die Primärfarbe ab: sie ist die
+ * Angabe, die eine Vorratsliste beantwortet, und das MHD dahinter ist die
+ * Einordnung. Tabellenziffern bleiben - ohne sie wandert das MHDn bei jedem
+ * Stepper-Schritt um mehr als eine Ziffernbreite. */
+.pantry-row__quantity {
+  font-weight: var(--font-weight-medium);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+  white-space: nowrap;
+}
+
+/* Ein Schritt am Stepper quittiert sich an der Menge (R24): ein kurzer Schein
+ * im Modulton, den pantry.js (acknowledgeQuantity) per Web Animations spielt.
+ * Hier steht nur die Farbe; der Radius gibt dem Schein seine Form. */
+.pantry-row__quantity {
+  --pantry-step-tint: color-mix(in srgb, var(--module-accent) var(--tint-raised), transparent);
+  border-radius: var(--radius-sm);
+}
+
+/* EINE Metazeile, und sie bricht nicht um.
+ *
+ * `.list-row__meta` darf umbrechen (`overflow-wrap: break-word`), weil dort im
+ * Einkauf eine Menge steht, die vollständig lesbar sein muss. Hier stehen zwei
+ * bis drei Angaben, und ein Umbruch macht aus einer 64px-Zeile eine mit 84 oder
+ * 106px - gemessen genau das, unmittelbar nachdem die Menge eingezogen war. */
+.pantry-row .list-row__meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 26rem: die Traegerbreiten sind gemessen 358px (390er-Telefon) und 720px (ab
+ * 768px); der Schnitt liegt dazwischen. Bis R24 liess die Regel hier das MHD
+ * weg („weglassen statt abschneiden") - jetzt bekommt es eine eigene Zeile. */
+@container list-rows (max-width: 26rem) {
+  /* MIT STATUS RUECKT DIE ZWEITE HAELFTE IN EINE EIGENE ZEILE (R24). Bis R24
+   * fiel das MHD hier weg (Zeilen mit Warenkorb, 168px Textspalte): Butter und
+   * Mehl verloren am Telefon ihr Datum, das der Desktop zeigte. Jetzt steht
+   * „1 Stück · Fast leer" oben und „MHD 11.11. · Kühlschrank" darunter - die
+   * Zeile waechst nur dort, wo ein Status steht, und das sind die Zeilen,
+   * derentwegen man die Liste oeffnet. */
+  .pantry-row__meta:has(.pantry-badge) {
+    white-space: normal;
+  }
+
+  .pantry-row__meta:has(.pantry-badge) > .pantry-row__where {
+    display: block;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .pantry-row__meta:has(.pantry-badge) > .pantry-row__where > .pantry-row__lead-sep {
+    display: none;
+  }
+}
+
+/* --------------------------------------------------------
+ * Produkte ueber den Chargen (#1448, Schritt 2)
+ * --------------------------------------------------------
+ * Die Produktzeile ist ein Aufklapp-Knopf in der Zeilengrammatik: Name, darunter
+ * die Summe ("4 l insgesamt · 2 Orte"), am Ende der Winkel der Gruppenkoepfe
+ * (`.list-group__chevron`, list-row.css), der zugeklappt zur Seite zeigt. Er
+ * steht dort, wo in den Chargenzeilen der Stepper steht - die Zeile hat keine
+ * Bedienung ausser dem Aufklappen, also gehoert ihr die ganze Breite. */
+.pantry-product__toggle {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--space-2);
+}
+
+.pantry-product__text {
+  display: grid;
+  gap: var(--space-0h);
+  min-width: 0;
+}
+
+.pantry-product__row .list-row__meta {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The product row takes the batch row's narrow rule (R24, above): since step 3
+ * of #1448 it can carry two statuses ("Expired yesterday · Running low") and
+ * the cart, and at 375px the second status was cut off. With a status the
+ * places move to a line of their own; the rule above hides their separator. */
+@container list-rows (max-width: 26rem) {
+  .pantry-product__row .pantry-row__meta:has(.pantry-badge) {
+    white-space: normal;
+  }
+
+  /* The total stays one piece ("2 l in all"); a status that does not fit
+   * beside it moves down whole, its separator with it. */
+  .pantry-product__row .pantry-row__meta:has(.pantry-badge) > .pantry-product__total {
+    white-space: nowrap;
+  }
+}
+
+.pantry-product__total {
+  font-weight: var(--font-weight-medium);
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-primary);
+}
+
+.pantry-product__badges:empty {
+  display: none;
+}
+
+/* The cart of a product row (#1448, step 3) stands beside the toggle, not
+ * inside it. Without a cart (the product is neither low nor out) the empty
+ * actions zone takes no room, unless it carries the more button of a product
+ * without batches: without a minimum that row has no cart (#2118) but must
+ * keep its delete. */
+.pantry-product__actions:not(:has(.pantry-row__cart, .row-action--more)) {
+  display: none;
+}
+
+.pantry-product__toggle .list-group__chevron {
+  color: var(--color-text-tertiary);
+  margin-inline-end: var(--space-2);
+}
+
+/* Die Chargen haengen unter ihrem Produkt: eingerueckt, mit einer Linie an der
+ * Einrueckkante, die sie als Teil des Produkts zeigt. Einruecken per Rand der
+ * Liste, nicht per Innenabstand der Zeile - die Zeilengeometrie traegt
+ * `.list-row` allein (test-frontend-audit.js). */
+.pantry-batches {
+  margin: 0;
+  margin-inline-start: var(--space-4);
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--color-border-subtle);
+  border-inline-start: 2px solid var(--color-border-subtle);
+}
+
+.pantry-batches > * + * {
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+/* Unter dem Produkt ist der Ort der Name der Charge: eine Stufe leiser als der
+ * Produktname darueber. */
+.pantry-row--batch .list-row__name {
+  font-weight: var(--font-weight-medium);
+  color: var(--color-text-secondary);
+}
+
+/* Das Datum einer Charge unter ihrem Produkt bleibt auch auf der schmalen Zeile
+ * stehen (`.pantry-row__date`, nicht `.pantry-row__expiry`): es unterscheidet
+ * zwei Chargen desselben Ortes. */
+.pantry-row__date {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Touch: das iOS-Minimum von 44pt gilt für Finger, nicht für Mauszeiger. */
+@media (hover: none) {
+  .pantry-stepper {
+    --pantry-step-btn: var(--target-base);
+  }
+}
+
+/* HIER STAND DER UMBRUCH DES STEPPERS, und er war die teuerste Zeile des
+ * Moduls. Unter 30rem Trägerbreite rückte das Mengenfeld ÜBER die beiden
+ * Knöpfe; die Bedienzone wurde damit 72,6px hoch und setzte die Zeilenhöhe auf
+ * 89,4px (gemessen 390x844) - nach dem Budget die höchste Zeile der App.
+ *
+ * DIE ENTSCHEIDUNG WAR RICHTIG GEMESSEN UND HAT SICH ÜBERLEBT. Ihr Anlass
+ * (Critique-Nachlauf 2026-07-30): einzeilig belegte der Stepper 167px der 262px
+ * Zeilenbreite, davon 71px allein das Mengenfeld, und dem Namen blieben 31px -
+ * „Olivenöl extra vergine" stand auf acht Zeilen. Der Umbruch gab dem Namen das
+ * 3,4-fache und kostete rund 20px Höhe. Damals wurde ausdrücklich verworfen,
+ * den Wert in die Metazeile zu setzen („er bleibt bei den Knöpfen, die ihn
+ * ändern").
+ *
+ * ZWEI DINGE, DIE DAMALS NICHT AUF DEM TISCH LAGEN. Erstens: der EINKAUF, der
+ * Nachbartab derselben Küchenleiste, trägt seine Menge seit jeher in
+ * `.list-row__meta`. Zwei Tabs schrieben dieselbe Angabe an zwei Orte - und
+ * genau solche Doppelschreibungen abzubauen ist der Zweck von `.list-row`.
+ * Zweitens, und das entkräftet den Preis: der umgebrochene Stepper war bereits
+ * exakt so breit wie seine Knopfzeile (100px, `width: calc(...)` unten). Ohne
+ * den Wert ist er genauso breit. Der Umzug kostet den Namen KEINEN Pixel - er
+ * behält seine 168px - und nimmt der Zeile nur ihre zweite Zeile.
+ *
+ * Was vom alten Block bleibt, ist damit nichts: kein Umbruch, keine feste
+ * Breite, keine `order`-Umkehr. Der Stepper ist wieder das, wonach er aussieht,
+ * zwei Knöpfe nebeneinander. */
+
+/* --------------------------------------------------------
+ * Formular
+ * -------------------------------------------------------- */
+
+/* Zwei Felder nebeneinander (Menge/Einheit, Ort/Kategorie): `.form-pair` in
+ * layout.css (R17, E6) - die Regel stand hier und galt im Einkauf nie. */
+
+/* Löschen links, Abbrechen/Speichern rechts: die destruktive Aktion teilt sich
+ * keine Kante mit der Primäraktion. */
+.pantry-form__delete {
+  margin-inline-end: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  /* .list-row bringt seine eigene reduced-motion-Rücknahme mit. */
+  .pantry-stepper__btn {
+    transition: none;
+  }
+}
+
+/* DER LOESCH-WISCH DER VORRATSZEILE (R16 Schritt 2b, pantry.js rowEl()).
+ * Buehne und Reveal-Panel kommen aus layout.css (`.swipe-row`). Den Chevron
+ * am Zeilenende zeigt der Vorrat nicht: dort steht der "+"-Knopf des Steppers,
+ * und der Pfeil laege auf seinem Ring (gemessen 390px). Die Geste lernt man am
+ * einmaligen Nudge (maybeShowSwipeHint); der feste Ort bleibt der Dialogfuss. */
+.pantry-swipe::after {
+  display: none;
+}
+} /* @layer legacy */
